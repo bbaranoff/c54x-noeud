@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""c54x-noeud - l'administration d'un nœud c54x monté par c54x-noeud.sh.
+
+    sudo c54x-noeud etat                 services, adresses, comptes
+    sudo c54x-noeud comptes              les comptes (adresse, inscrit le, par quel moyen)
+    sudo c54x-noeud mdp ADRESSE          un nouveau mot de passe pour ce compte (le crée s'il n'existe pas), affiché une fois
+    sudo c54x-noeud supprimer ADRESSE    retire le compte de la porte (son numéro reste dans le HLR)
+    sudo c54x-noeud admin-mdp            un nouveau mot de passe pour l'administrateur (htpasswd), affiché une fois
+
+Les comptes sont dans le magasin de la porte (workerd, /var/lib/c54x-noeud/kv), qu'on joint par
+127.0.0.1:8788 avec le jeton de /etc/c54x-noeud/porte.env. Les mots de passe sont gardés comme le fait le
+Worker de c54x.org : PBKDF2-SHA256, 100 000 tours, sel = un UUID, 32 octets en hexadécimal.
+"""
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+
+ENV = "/etc/c54x-noeud/porte.env"
+CONF = "/etc/c54x-noeud/noeud.conf"
+HTPASSWD = "/etc/apache2/c54x-noeud.htpasswd"
+GESTION = "http://127.0.0.1:8788"
+ALPHA = "abcdefghjkmnpqrstuvwxyz23456789"       # celui du Worker (pwNew) : minuscules et chiffres, sans ambiguïté
+SERVICES = ("c54x-porte", "osmo-web", "apache2", "osmo-bienvenue", "c54x-banc", "osmo-hlr", "osmo-msc", "osmo-bsc")
+
+
+def lire_env(p):
+    d = {}
+    try:
+        with open(p) as f:
+            for l in f:
+                l = l.strip()
+                if l and not l.startswith("#") and "=" in l:
+                    k, v = l.split("=", 1)
+                    d[k] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return d
+
+
+def kv(methode, chemin, corps=None):
+    jeton = lire_env(ENV).get("GESTION_JETON", "")
+    if not jeton:
+        sys.exit("c54x-noeud : pas de jeton dans %s (à lancer en root)" % ENV)
+    r = urllib.request.Request(GESTION + chemin, data=corps.encode() if corps is not None else None, method=methode,
+                               headers={"Authorization": "Bearer " + jeton})
+    try:
+        with urllib.request.urlopen(r, timeout=15) as o:
+            return o.read().decode()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        sys.exit("c54x-noeud : la porte répond %d" % e.code)
+    except OSError as e:
+        sys.exit("c54x-noeud : la porte (c54x-porte, %s) ne répond pas : %s" % (GESTION, e))
+
+
+def cle(adresse):
+    return "/kv/" + urllib.parse.quote("u:" + adresse, safe="")
+
+
+def comptes():
+    noms = json.loads(kv("GET", "/kv?prefix=" + urllib.parse.quote("u:")) or "[]")
+    out = []
+    for n in noms:
+        rec = json.loads(kv("GET", "/kv/" + urllib.parse.quote(n, safe="")) or "{}")
+        out.append((n[2:], rec))
+    return out
+
+
+def mdp(adresse):
+    adresse = adresse.strip().lower()
+    if "@" not in adresse or "|" in adresse or len(adresse) > 254:
+        sys.exit("c54x-noeud : une adresse (identifiant avec @) est attendue")
+    rec = json.loads(kv("GET", cle(adresse)) or "{}")
+    pw = "".join(secrets.choice(ALPHA) for _ in range(14))
+    sel = str(uuid.uuid4())
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), sel.encode(), 100000, 32).hex()
+    rec.update(hash=h, salt=sel)
+    for k in ("hash2", "salt2", "pending"):
+        rec.pop(k, None)
+    rec.setdefault("since", datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))
+    rec.setdefault("via", "mail")
+    kv("PUT", cle(adresse), json.dumps(rec))
+    print("identifiant  : %s\nmot de passe : %s\n(à transmettre à la personne ; il n'est gardé que haché)" % (adresse, pw))
+
+
+def admin_mdp():
+    conf = lire_env(CONF)
+    login = conf.get("ADMIN", "admin")
+    pw = secrets.token_urlsafe(15)
+    subprocess.run(["htpasswd", "-iB", HTPASSWD, login], input=pw.encode(), check=True, capture_output=True)
+    print("administrateur : %s\nmot de passe   : %s" % (login, pw))
+
+
+def etat():
+    conf = lire_env(CONF)
+    for s in SERVICES:
+        r = subprocess.run(["systemctl", "is-active", s], capture_output=True, text=True).stdout.strip()
+        print("  %-16s %s" % (s, r))
+    print("console : %s/web/" % conf.get("URL", "?"))
+    print("adresse pour le téléphone (c54x-tel « Mon nœud », appli Android) : %s" % conf.get("URL", "?"))
+    try:
+        print("comptes : %d" % len(comptes()))
+    except SystemExit as e:
+        print(e)
+
+
+def main(a):
+    if os.geteuid() != 0:
+        sys.exit("c54x-noeud : à lancer en root (sudo)")
+    if not a or a[0] in ("-h", "--help", "aide"):
+        print(__doc__)
+        return
+    c = a[0]
+    if c == "etat":
+        etat()
+    elif c == "comptes":
+        for adr, rec in comptes():
+            print("%-40s %s  %s%s" % (adr, rec.get("since", "?")[:10], rec.get("via", "?"),
+                                      "  (jamais connecté)" if rec.get("pending") else ""))
+    elif c == "mdp" and len(a) == 2:
+        mdp(a[1])
+    elif c == "supprimer" and len(a) == 2:
+        kv("DELETE", cle(a[1].strip().lower()))
+        print("retiré : %s" % a[1])
+    elif c == "admin-mdp":
+        admin_mdp()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
